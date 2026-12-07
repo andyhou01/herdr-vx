@@ -5,6 +5,9 @@
 // overwrite a file that changed on disk. Editing keeps the tab (it stops being the reused
 // preview), and the tab bar shows a dot while there are unsaved changes (shared "vx.dirty").
 // A viewer value with { line } (Search, Problems) selects and scrolls to that line.
+// Wrap (⤶) wraps long lines: Code then shows Herdr's editor read-only with soft wrap (the rows
+// are a fixed-height list, so they can't wrap). On by default for Markdown and text, off for code.
+// ⌘-click a link in Code or Edit opens it: web links in the browser, files in this preview.
 import { div, image } from "gpui-kit";
 import { v_flex, h_flex, v_virtual_list, Scrollbar, TextView, VirtualListScrollHandle, EditorState, Editor } from "gpui-base";
 import { theme, readTextFile, writeTextFile, exec, appHome, settings, shared, setShared, notify, props, panes, spaces, run, home } from "herdr";
@@ -16,6 +19,7 @@ import { parseHunks } from "./git-core.js";
 import { lexLines, languageOf, syntaxColors } from "./syntax-core.js";
 import { TEXT, Icon, IconButton, FileIcon, Message, codeFont, codeSize, tint } from "./ui.js";
 import { viewerValue, viewerTab, keptTabs } from "./tabs.js";
+import { linkAt, linkTarget } from "./link-core.js";
 
 const BLAME_W = 230;
 
@@ -24,8 +28,24 @@ const POLL_MS = 2000;
 const MAX_LINES = 20000;
 const IMAGE = /\.(png|jpe?g|gif|webp|bmp|svg|ico)$/i;
 const MARKDOWN = /\.(md|markdown|mdx)$/i;
+const PROSE = /\.(md|markdown|mdx|txt|rst|adoc)$/i;
 // $1 source, $2 copy: copy only when different, so an unchanged image never reloads.
 const COPY = 'mkdir -p -- "$(dirname -- "$2")" && { cmp -s -- "$1" "$2" || cp -- "$1" "$2"; }';
+
+const editorSyntax = () => {
+  const C = syntaxColors(theme());
+  return { keyword: C.keyword, string: C.string, comment: C.comment, function: C.fn, type: C.type, number: C.number, constant: C.constant };
+};
+
+const lineStart = (text, line) => {
+  let at = 0;
+  for (let n = 1; n < line; n++) {
+    const i = text.indexOf("\n", at);
+    if (i < 0) break;
+    at = i + 1;
+  }
+  return at;
+};
 
 export const previewMethods = {
   initPreview(p, cx) {
@@ -118,6 +138,8 @@ export const previewMethods = {
       this.mdCode = false;
       this.selLine = this.firstFileSeen ? null : this.selLine ?? null;
       this.editor = null;
+      this.reader?.release();
+      this.reader = null;
       this.diskChanged = false;
       this.firstFileSeen = true;
       this.blame = null;
@@ -155,6 +177,7 @@ export const previewMethods = {
         if (this.jumpLine && text === this.text && this.lines) {
           this.selLine = Math.min(this.jumpLine, this.lines.length);
           this.scroller.scroll_to_item(this.selLine - 1, "center");
+          if (this.reader) this.selectLineIn(this.reader, this.selLine);
           this.jumpLine = null;
         }
         if (text === null) this.problem = "This file is no longer there.";
@@ -173,6 +196,7 @@ export const previewMethods = {
           if (this.jumpLine) {
             this.selLine = Math.min(this.jumpLine, this.lines.length);
             this.scroller.scroll_to_item(this.selLine - 1, "center");
+            this.jumpToReader = this.selLine;
             this.jumpLine = null;
           }
           if (this.wantHistory) {
@@ -194,6 +218,7 @@ export const previewMethods = {
         } else this.hunks = [];
       } finally {
         this.readingPreview = false;
+        this.syncReader();
         cx.notify();
       }
     });
@@ -204,6 +229,7 @@ export const previewMethods = {
     this.blameOn = !this.blameOn;
     localStorage.setItem("blame", this.blameOn ? "1" : "0");
     if (this.blameOn) this.loadBlame(cx);
+    else this.syncReader();
     cx.notify();
   },
 
@@ -324,6 +350,100 @@ export const previewMethods = {
       .child(Scrollbar.vertical(listId).viewport_from_layout().absolute().inset_0());
   },
 
+  // ── wrap and links ─────────────────────────────────────────────────────────────────────
+  // Markdown and text wrap unless turned off, code doesn't unless turned on; each is remembered.
+  wrapKey() {
+    return PROSE.test(this.file?.rel ?? "") ? "wrap.prose" : "wrap.code";
+  },
+
+  wrapOn() {
+    const s = localStorage.getItem(this.wrapKey());
+    return s === null || s === undefined ? PROSE.test(this.file?.rel ?? "") : s === "1";
+  },
+
+  // Blame and the change bars live in the rows, so Code wraps only while Blame is off.
+  showsWrapped() {
+    return this.wrapOn() && (Boolean(this.editor) || (!this.blameOn && !this.truncated));
+  },
+
+  toggleWrap(cx) {
+    const on = !this.showsWrapped();
+    localStorage.setItem(this.wrapKey(), on ? "1" : "0");
+    this.editor?.set_soft_wrap(on);
+    if (on && this.blameOn && !this.editor) {
+      this.blameOn = false;
+      localStorage.setItem("blame", "0");
+    }
+    this.syncReader();
+    cx.notify();
+  },
+
+  // The wrapped Code view: Herdr's editor, read-only, kept in step with the file on disk. Editor
+  // state can't be made during render, so this runs after a read and from the clicks that show it.
+  syncReader() {
+    const f = this.file;
+    if (!f || this.text === undefined || this.text === null || IMAGE.test(f.rel) || this.editor) return;
+    if ((MARKDOWN.test(f.rel) && !this.mdCode) || !this.showsWrapped()) return;
+    if (!this.reader) {
+      this.reader = EditorState.new({
+        language: languageOf(f.rel) ?? undefined, value: this.text, font_family: codeFont(), font_size: codeSize(),
+        readonly: true, soft_wrap: true, syntax: editorSyntax(),
+      });
+      this.readerText = this.text;
+      if (this.selLine) this.selectLineIn(this.reader, this.selLine);
+    } else if (this.readerText !== this.text) {
+      this.reader.set_value(this.text);
+      this.readerText = this.text;
+    }
+    if (this.jumpToReader) {
+      this.selectLineIn(this.reader, this.jumpToReader);
+      this.jumpToReader = null;
+    }
+  },
+
+  readView() {
+    return this.linkClicks(div().id("pv-reader").flex_1().min_w(0).h_full().min_h(0).font_family(codeFont()), this.reader)
+      .child(Editor.new(this.reader).size_full());
+  },
+
+  selectLineIn(state, line) {
+    const at = lineStart(state.value(), line);
+    state.set_selected_range({ start: at, end: at });
+  },
+
+  cursorLine(state) {
+    const v = state.value();
+    const at = state.selected_range().start;
+    let n = 1;
+    for (let i = v.indexOf("\n"); i !== -1 && i < at; i = v.indexOf("\n", i + 1)) n++;
+    return n;
+  },
+
+  // ⌘-click: the press has already put the cursor under the pointer, so open the link there.
+  linkClicks(el, state) {
+    return el.on_window_mouse_up("left", (e) => {
+      const p = e.local_position;
+      const b = e.bounds;
+      if (!e.modifiers?.platform || !p || !b || p.x < 0 || p.y < 0 || p.x > b.width || p.y > b.height) return;
+      if (state !== this.reader && state !== this.editor) return;
+      const v = state.value();
+      const at = state.selected_range().start;
+      const s = v.lastIndexOf("\n", at - 1) + 1;
+      const end = v.indexOf("\n", at);
+      this.openLink(linkAt(v.slice(s, end < 0 ? v.length : end), at - s));
+    });
+  },
+
+  // Web links open in the browser. Files open in this preview; one outside the repo is only shown
+  // in Finder (never launched: it could be something that runs). Other schemes are left alone.
+  openLink(url) {
+    const f = this.file;
+    const to = f ? linkTarget(url, f.root, f.rel) : null;
+    if (to?.web) exec("open", [to.web]).catch(() => {});
+    else if (to?.rel) showInViewer(MOD, { root: f.root, on: f.on ?? null, rel: to.rel }, to.rel.split("/").pop());
+    else if (to?.outside && !f.on) exec("open", ["-R", "--", to.outside]).catch(() => {});
+  },
+
   // ── editing ────────────────────────────────────────────────────────────────────────────
   dirtyKey() {
     return this.file ? `${this.file.root}/${this.file.rel}` : null;
@@ -343,10 +463,9 @@ export const previewMethods = {
   startEdit(cx) {
     if (!this.file || this.file.on || this.text === undefined || this.text === null) return;
     this.keepTab();
-    const C = syntaxColors(theme());
     this.editor = EditorState.new({
       language: languageOf(this.file.rel) ?? undefined, value: this.text, font_family: codeFont(), font_size: codeSize(),
-      syntax: { keyword: C.keyword, string: C.string, comment: C.comment, function: C.fn, type: C.type, number: C.number, constant: C.constant },
+      soft_wrap: this.wrapOn(), syntax: editorSyntax(),
     });
     this.saved = this.text;
     this.editor.on("change", (_e, cx) => { this.setDirty(this.editor.value() !== this.saved); cx.notify(); });
@@ -363,6 +482,7 @@ export const previewMethods = {
     this.editor = null;
     this.diskChanged = false;
     this.setDirty(false);
+    this.syncReader();
     cx.notify();
   },
 
@@ -449,18 +569,23 @@ export const previewMethods = {
     const md = MARKDOWN.test(f.rel);
     const abs = `${f.root}/${f.rel}`;
     const dir = f.rel.includes("/") ? f.rel.slice(0, f.rel.lastIndexOf("/")) : "";
+    const codeView = !IMAGE.test(f.rel) && (!md || this.mdCode);
+    const wrapped = codeView && this.showsWrapped();
+    const reading = wrapped && !this.editor;
     root.child(h_flex().h(30).flex_none().px(10).gap(8).items_center().border_b(1).border_color(t.border).text_size(TEXT.small)
       .child(FileIcon(this.icons, abs, { size: 14 }))
       .child(div().flex_none().max_w(320).truncate().font_medium().child(f.rel.split("/").pop()))
       .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(dir))
       .when(md, (el) => el
         .child(IconButton({ id: "pv-md", icon: "eye", label: "Rendered", active: !this.mdCode, onClick: (cx) => { this.mdCode = false; cx.notify(); }, size: 22 }))
-        .child(IconButton({ id: "pv-code", icon: "file", label: "Code", active: this.mdCode, onClick: (cx) => { this.mdCode = true; cx.notify(); }, size: 22 })))
+        .child(IconButton({ id: "pv-code", icon: "file", label: "Code", active: this.mdCode, onClick: (cx) => { this.mdCode = true; this.syncReader(); cx.notify(); }, size: 22 })))
+      .when(codeView && this.text !== undefined, (el) => el
+        .child(IconButton({ id: "pv-wrap", icon: "wrap", label: wrapped ? "Don't wrap long lines" : this.truncated && !this.editor ? "Too long to wrap" : "Wrap long lines", active: wrapped, disabled: !wrapped && this.truncated && !this.editor, onClick: (cx) => this.toggleWrap(cx), size: 22 })))
       .when(!md || this.mdCode, (el) => el
-        .when(Boolean(this.selLine), (e2) => e2.child(div().text_size(TEXT.caption).text_color(t.dim).child(`line ${this.selLine}`)))
+        .when(Boolean(this.selLine) && !reading, (e2) => e2.child(div().text_size(TEXT.caption).text_color(t.dim).child(`line ${this.selLine}`)))
         .child(IconButton({ id: "pv-blame", icon: "blame", label: this.blameOn ? "Hide blame" : "Blame (author · age per line, heatmap)", active: Boolean(this.blameOn), onClick: (cx) => this.toggleBlame(cx), size: 22 }))
         .child(IconButton({ id: "pv-hist", icon: "history", label: "File history", active: this.history?.kind === "file", onClick: (cx) => (this.history?.kind === "file" ? ((this.history = null), cx.notify()) : this.openHistory("file", cx)), size: 22 }))
-        .child(IconButton({ id: "pv-lhist", icon: "line-history", label: this.selLine ? `History of line ${this.selLine}` : "Click a line, then show its history", disabled: !this.selLine, active: this.history?.kind === "line", onClick: (cx) => this.openHistory("line", cx), size: 22 })))
+        .child(IconButton({ id: "pv-lhist", icon: "line-history", label: reading ? "History of the cursor's line" : this.selLine ? `History of line ${this.selLine}` : "Click a line, then show its history", disabled: !reading && !this.selLine, active: this.history?.kind === "line", onClick: (cx) => { if (reading && this.reader) this.selLine = this.cursorLine(this.reader); this.openHistory("line", cx); }, size: 22 })))
       .when(!f.on && !IMAGE.test(f.rel) && this.text !== undefined, (el) => el
         .when(Boolean(this.editor) && this.editor?.value() !== this.saved, (e2) => e2
           .child(div().id("pv-revert").px(8).h(22).flex().items_center().rounded(5).cursor_pointer().text_size(TEXT.caption).text_color(t.muted).hover((st) => st.bg(t.hover)).on_click((_e, cx) => this.revert(cx)).child("Revert"))
@@ -494,13 +619,14 @@ export const previewMethods = {
     if (this.text === undefined) return root.child(Message("Loading…"));
     if (md && !this.mdCode)
       return root.child(div().id("pv-md-body").flex_1().min_h(0).overflow_y_scrollbar().px(28).py(18)
-        .child(TextView.markdown(`md-${this.fileKey}`, this.text).w_full().text_size(TEXT.title).selectable(true).scrollable(false)));
+        .child(TextView.markdown(`md-${this.fileKey}`, this.text).w_full().text_size(TEXT.title).selectable(true).scrollable(false)
+          .on_link_click((url) => this.openLink(url))));
     if (this.editor) {
-      return root.child(div().id("pv-editor").flex_1().min_h(0).font_family(codeFont())
+      return root.child(this.linkClicks(div().id("pv-editor").flex_1().min_h(0).font_family(codeFont()), this.editor)
         .on_key_down((e, cx) => { if (e.key === "s" && e.modifiers?.platform) { cx.stop_propagation(); this.save(cx); } })
         .child(Editor.new(this.editor).size_full()));
     }
-    root.child(h_flex().flex_1().min_h(0).child(this.codeRows(t)).when(Boolean(this.history), (el) => el.child(this.historyDrawer(t))));
+    root.child(h_flex().flex_1().min_h(0).child(reading && this.reader ? this.readView() : this.codeRows(t)).when(Boolean(this.history), (el) => el.child(this.historyDrawer(t))));
     if (this.truncated) root.child(Message(`Showing the first ${MAX_LINES.toLocaleString()} lines.`));
     return root;
   },

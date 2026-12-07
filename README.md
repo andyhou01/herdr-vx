@@ -1,5 +1,20 @@
 # herdr-vx
 
+> **andyhou01's fork** of [sardar099/herdr-vx](https://github.com/sardar099/herdr-vx), with:
+>
+> - **Wrap in the file preview (vx-files):** a ⤶ button wraps long lines. Markdown and text wrap by
+>   default, code doesn't; each choice is remembered. Code then shows Herdr's editor read-only with
+>   soft wrap, and Edit wraps too. Blame needs the unwrapped rows, so turning Wrap on turns it off.
+> - **⌘-click links** in the preview's Code and Edit views: web links open in the browser, files in the
+>   repo open in the preview, and a path elsewhere is only shown in Finder. In Rendered, links to
+>   local files open in the preview too.
+> - **Files keeps your folder (shared/ws.js):** while a file preview or diff has focus, the panels keep
+>   the last terminal's folder instead of jumping to the space's start folder (often `~`).
+>
+> Install just the mods you use: `./sync.sh vx-files vx-changes vx-graph vx-icons` (sync.sh also
+> copies `themes/` and `bin/vx-edit`). To update: `git pull`, then the same command. To take
+> upstream's changes: `git fetch upstream && git merge upstream/main`, `npm test`, push.
+
 A VS Code-style workspace for [Herdr Desktop](https://herdr.dev): a multi-root Explorer, Search across
 every repo, GitLens-style git, GitLab and GitHub CI, a commit graph, file preview and editing, a
 package-script runner, and a bottom panel with Problems, Terminal and Ports, all following the repo
