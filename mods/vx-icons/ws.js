@@ -26,13 +26,34 @@ export function focusInfo() {
 export const workspace = () => shared("vx.workspace") ?? null;
 export const active = () => shared("vx.active") ?? null;
 
+// The last folder a focused terminal chose, per space. When a mod pane (a file preview, a diff)
+// or a panel has focus, it's kept instead of falling back to the space's start folder (often ~).
+const kept = new Map();
+const FROM_TERMINAL = ["root", "repo", "focus"];
+
+// A terminal in the focused tab, else elsewhere in the space; ones inside a repo first.
+function spaceTerminal(space) {
+  if (!space) return null;
+  const tabs = new Set((space.tabs ?? []).map((t) => t.id));
+  const tab = focused()?.tab;
+  const rank = (p) => (p.tab === tab ? 0 : 2) + (p.branch ? 0 : 1);
+  const p = panes().filter((x) => x.terminal && x.cwd && tabs.has(x.tab)).sort((a, b) => rank(a) - rank(b))[0];
+  return p ? { cwd: p.cwd, branch: p.branch ?? null, on: space.machine ?? null } : null;
+}
+
 // The folder this mod shows, why ("root" | "repo" | "active" | "focus" | "space"), and the focus.
 export function ctx() {
   const focus = focusInfo();
-  return {
-    ...chooseContext({ focus, roots: workspace()?.roots ?? [], active: active(), spaceFolder: focus.space?.folder ?? null }),
-    focus,
-  };
+  const roots = workspace()?.roots ?? [];
+  const spaceFolder = focus.space?.folder ?? null;
+  const spaceKey = focus.space?.id ?? "";
+  let c = chooseContext({ focus, roots, active: active(), spaceFolder });
+  if (FROM_TERMINAL.includes(c.source)) kept.set(spaceKey, c);
+  else if (c.source === "space") {
+    const term = kept.has(spaceKey) ? null : spaceTerminal(focus.space);
+    c = kept.get(spaceKey) ?? (term ? chooseContext({ focus: term, roots, active: null, spaceFolder }) : c);
+  }
+  return { ...c, focus };
 }
 
 // by "pick": you chose it (wins over the focused terminal until focus moves); "focus": followed.
