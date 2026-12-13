@@ -14,6 +14,11 @@ const INDENT = 12;
 const PER_FOLDER = 2000;
 const MAX_ROWS = 8000;
 const MATCHES = 300;
+// How often the shown folder's repo is looked up again (a `git init` makes a nested repo).
+const RECHECK_MS = 5000;
+// A load still marked running after this long was lost (exec gives up after 30 s): start anew.
+const LOST_MS = 45000;
+const busy = (since) => Boolean(since) && Date.now() - since < LOST_MS;
 
 // Null-separated "d|f", name pairs; the folder is $1, never part of the script text.
 const LIST = `cd -- "$1" || exit 2; n=0; for p in * .[!.]* ..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; [ "$p" = .git ] && continue; if [ -d "$p" ]; then printf 'd\\0%s\\0' "$p"; else printf 'f\\0%s\\0' "$p"; fi; n=$((n+1)); [ $n -ge ${PER_FOLDER} ] && break; done; exit 0`;
@@ -71,7 +76,8 @@ export const treeMethods = {
     });
   },
 
-  // Called every 400 ms: a new context starts over, a change elsewhere rereads.
+  // Called every 400 ms: a new context starts over, a change elsewhere rereads, and now and then
+  // the folder's repo is looked up again.
   followTree(cx) {
     const c = ctx();
     const key = contextKey(c);
@@ -81,11 +87,38 @@ export const treeMethods = {
     } else if (changedAt() !== this.seenChange) {
       this.seenChange = changedAt();
       this.reload(cx);
+    } else if (Date.now() - (this.checkedAt ?? 0) > RECHECK_MS) {
+      this.recheckRoot(c, cx);
     }
+  },
+
+  // The same folder can turn into its own repo (git init inside a parent repo) or stop being one.
+  recheckRoot(c, cx) {
+    this.checkedAt = Date.now();
+    if (!c.cwd || busy(this.rechecking)) return;
+    this.rechecking = Date.now();
+    const key = this.key;
+    cx.spawn(async (cx) => {
+      try {
+        const top = await repoTop(this.tops, c.cwd, c.on);
+        if (this.key === key && (top ?? c.cwd) !== this.root) this.switchTo(c, cx);
+      } finally {
+        this.rechecking = 0;
+      }
+    });
+  },
+
+  // Refresh: look the repo up again and reread everything.
+  refreshTree(cx) {
+    this.index = null;
+    this.tops.clear();
+    this.recheckRoot(ctx(), cx);
+    this.reload(cx, true);
   },
 
   switchTo(c, cx) {
     const key = this.key;
+    this.checkedAt = Date.now();
     cx.spawn(async (cx) => {
       const top = c.cwd ? await repoTop(this.tops, c.cwd, c.on) : null;
       if (this.key !== key) return;
@@ -104,36 +137,40 @@ export const treeMethods = {
       } catch {
         this.openDirs = new Set();
       }
-      this.reload(cx);
+      this.reload(cx, true);
       this.watchRoot(cx);
     });
   },
 
-  reload(cx) {
-    if (!this.root || this.reloading) return;
-    this.reloading = true;
+  // force: start even while another load runs (a new folder); the older one then changes nothing.
+  reload(cx, force = false) {
+    if (!this.root || (!force && busy(this.reloading))) return;
+    const run = (this.reloadRun = (this.reloadRun ?? 0) + 1);
     const root = this.root;
+    const current = () => this.reloadRun === run && this.root === root;
+    this.reloading = Date.now();
     cx.spawn(async (cx) => {
       try {
         for (const rel of ["", ...this.openDirs]) {
-          if (this.root !== root) return;
+          if (!current()) return;
           await this.loadDir(rel).catch((e) => {
             if (!rel) throw e;
             this.openDirs.delete(rel);
           });
         }
-        if (this.isRepo) await this.loadGit();
-        this.error = null;
+        if (this.isRepo && current()) await this.loadGit();
+        if (current()) this.error = null;
       } catch (e) {
-        if (this.root === root) this.error = String(e?.message ?? e);
+        if (current()) this.error = String(e?.message ?? e);
       } finally {
-        this.reloading = false;
+        if (this.reloadRun === run) this.reloading = 0;
         cx.notify();
       }
     });
   },
 
   async loadDir(rel) {
+    const entries = this.entries;
     const dir = rel ? `${this.root}/${rel}` : this.root;
     const r = await exec("sh", ["-c", LIST, "vx-files", dir], { on: this.on });
     if (r.code !== 0) throw new Error(r.stderr.trim() || `Cannot list ${dir}`);
@@ -141,7 +178,7 @@ export const treeMethods = {
     const list = [];
     for (let i = 0; i + 1 < f.length; i += 2) list.push({ name: f[i + 1], dir: f[i] === "d" });
     list.sort((a, b) => Number(b.dir) - Number(a.dir) || natural(a.name, b.name));
-    this.entries.set(rel, list);
+    entries.set(rel, list);
   },
 
   async loadGit() {
@@ -345,7 +382,7 @@ export const treeMethods = {
       .when(changed > 0, (el) => el.child(Badge(`${changed}`, t.ansi3)))
       .child(IconButton({ id: "f-dots", icon: "dot-files", label: this.showDots ? "Hide dotfiles" : "Show dotfiles", active: !this.showDots, onClick: (cx) => { this.showDots = !this.showDots; localStorage.setItem("dots", this.showDots ? "1" : "0"); cx.notify(); }, size: 22 }))
       .child(IconButton({ id: "f-collapse", icon: "collapse", label: "Collapse all", onClick: (cx) => this.collapseAll(cx), size: 22 }))
-      .child(IconButton({ id: "f-refresh", icon: "refresh", label: "Refresh", spinning: Boolean(this.reloading), onClick: (cx) => { this.index = null; this.reload(cx); }, size: 22 }));
+      .child(IconButton({ id: "f-refresh", icon: "refresh", label: "Refresh", spinning: busy(this.reloading), onClick: (cx) => this.refreshTree(cx), size: 22 }));
     const search = h_flex().h(34).flex_none().px(8).items_center()
       .child(h_flex().flex_1().h(26).px(8).gap(6).items_center().rounded(6).border_1().border_color(t.border).bg(t.input ?? t.background)
         .child(Icon("search", 12).text_color(t.dim))
@@ -357,7 +394,7 @@ export const treeMethods = {
       const rows = this.filter ? this.filterRows() : this.treeRows();
       this.lastRows = rows;
       if (this.filter && !this.index) body.child(Message("Indexing…"));
-      else if (!rows.length) body.child(Message(this.filter ? "No matches." : this.reloading ? "Loading…" : "Empty folder."));
+      else if (!rows.length) body.child(Message(this.filter ? "No matches." : busy(this.reloading) ? "Loading…" : "Empty folder."));
       else {
         const listId = `f-list-${this.root}-${this.filter ? "q" : "t"}`;
         body

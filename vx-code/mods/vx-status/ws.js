@@ -70,13 +70,16 @@ export const changedAt = () => shared("vx.changed")?.at ?? 0;
 export const git = (args, { cwd, on = null, timeout } = {}) =>
   exec("git", [...READ, ...args], { cwd, on, ...(timeout ? { timeout } : {}) });
 
-// The repository top for a folder, or null. Cached per copy (pass the copy's own Map).
+// The repository top for a folder, or null. Cached per copy (pass the copy's own Map) for a few
+// seconds only, so a folder that becomes a repo (git init) or stops being one is noticed.
+const TOP_TTL_MS = 5000;
 export async function repoTop(cache, cwd, on) {
   const key = `${on ?? ""}|${cwd}`;
-  if (cache.has(key)) return cache.get(key);
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < TOP_TTL_MS) return hit.top;
   const r = await git(["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
   const top = r?.code === 0 ? r.stdout.trim() : null;
-  cache.set(key, top);
+  if (r) cache.set(key, { top, at: Date.now() });
   return top;
 }
 

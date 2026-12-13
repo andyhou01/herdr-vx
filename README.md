@@ -10,6 +10,9 @@
 >   local files open in the preview too.
 > - **Files keeps your folder (shared/ws.js):** while a file preview or diff has focus, the panels keep
 >   the last terminal's folder instead of jumping to the space's start folder (often `~`).
+> - **Files notices `git init` (shared/ws.js, vx-files):** a folder's repo is looked up again every
+>   few seconds, so a new repo inside a parent repo shows itself, not the parent. A Files load that
+>   never finished no longer leaves it on "Loading…", and Refresh looks the repo up again.
 >
 > Install just the mods you use: `./sync.sh vx-files vx-changes vx-graph vx-icons` (sync.sh also
 > copies `themes/` and `bin/vx-edit`). To update: `git pull`, then the same command. To take
